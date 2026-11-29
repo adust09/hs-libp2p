@@ -19,7 +19,7 @@ import LibP2P.Protocol.Ping (PingResult (..), registerPingHandler, sendPing)
 import LibP2P.Switch (addTransport, newSwitchWithConfig, switchClose)
 import LibP2P.Switch.Dial (dial)
 import LibP2P.Switch.Listen (defaultConnectionGater, switchListen)
-import LibP2P.Switch.Types (SwitchConfig (..), defaultSwitchConfig)
+import LibP2P.Switch.Types (DialError (..), SwitchConfig (..), defaultSwitchConfig)
 import LibP2P.Transport (Transport)
 import LibP2P.Transport.QUIC (newQUICTransport)
 import LibP2P.Transport.TCP (newTCPTransport)
@@ -40,6 +40,15 @@ spec = do
     it "decodes /bin/" $
       decodeSwarmKey ("/key/swarm/psk/1.0.0/\n/bin/\n" <> keyBytes)
         `shouldBe` pskFromBytes keyBytes
+    it "ignores blank lines after the key, as go-libp2p does" $ do
+      decodeSwarmKey ("/key/swarm/psk/1.0.0/\n/base16/\n" <> hexKey <> "\n\n")
+        `shouldBe` pskFromBytes keyBytes
+      decodeSwarmKey "/key/swarm/psk/1.0.0/\r\n/base64/\r\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\r\n\r\n"
+        `shouldBe` pskFromBytes keyBytes
+    -- go-libp2p's DecodeV1PSK reads exactly two header lines, so a peer
+    -- accepting this file would hold a key its go peers refuse to load.
+    it "rejects a blank line before the key, as go-libp2p does" $
+      decodeSwarmKey ("/key/swarm/psk/1.0.0/\n\n/base16/\n" <> hexKey) `shouldSatisfy` isLeft
     it "rejects an unknown codec" $
       decodeSwarmKey ("/key/swarm/psk/2.0.0/\n/base16/\n" <> hexKey) `shouldSatisfy` isLeft
     it "rejects an unknown encoding" $
@@ -97,8 +106,10 @@ spec = do
     it "fails to connect to a node outside the private network" $
       dialResult (Just key0) Nothing tcp >>= (`shouldSatisfy` failedToConnect)
 
-    it "refuses a transport without a raw byte stream" $
-      dialResult (Just key0) (Just key0) quic >>= (`shouldSatisfy` failedToConnect)
+    it "refuses a transport without a raw byte stream with a typed dial error" $
+      dialResult (Just key0) (Just key0) quic >>= \case
+        Just (Left (Left (DialUpgradeFailed message))) -> message `shouldContain` "pnet"
+        other -> expectationFailure ("expected DialUpgradeFailed, got " <> show other)
 
 tcp, quic :: (KeyPair -> IO Transport, Multiaddr)
 tcp = (const newTCPTransport, Multiaddr [IP4 0x7f000001, TCP 0])
@@ -125,7 +136,7 @@ readExactly stream n
       chunk <- streamReadChunk stream n
       (chunk <>) <$> readExactly stream (n - BS.length chunk)
 
-failedToConnect :: Maybe (Either String PingResult) -> Bool
+failedToConnect :: Maybe (Either (Either DialError String) PingResult) -> Bool
 failedToConnect (Just (Right _)) = False
 failedToConnect _ = True
 
@@ -135,7 +146,7 @@ dialResult ::
   Maybe PSK ->
   Maybe PSK ->
   (KeyPair -> IO Transport, Multiaddr) ->
-  IO (Maybe (Either String PingResult))
+  IO (Maybe (Either (Either DialError String) PingResult))
 dialResult clientKey serverKey (mkTransport, listenAddress) = do
   (clientPeer, clientIdentity) <- identity
   (serverPeer, serverIdentity) <- identity
@@ -148,8 +159,8 @@ dialResult clientKey serverKey (mkTransport, listenAddress) = do
       addresses <- switchListen server defaultConnectionGater [listenAddress]
       timeout 10000000 $
         dial client serverPeer addresses >>= \case
-          Left err -> pure (Left (show err))
-          Right connection -> either (Left . show) Right <$> sendPing client connection
+          Left err -> pure (Left (Left err))
+          Right connection -> either (Left . Right . show) Right <$> sendPing client connection
 
 identity :: IO (PeerId, KeyPair)
 identity = do

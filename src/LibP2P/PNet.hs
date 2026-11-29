@@ -14,9 +14,11 @@ module LibP2P.PNet (
   protectStream,
   protectStreamWithNonce,
   protectConnection,
+  PNetError (..),
 ) where
 
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newMVar)
+import Control.Exception (Exception (..), throwIO)
 import Crypto.Cipher.XSalsa qualified as XSalsa
 import Crypto.Random (getRandomBytes)
 import Data.ByteArray.Encoding (Base (..), convertFromBase)
@@ -46,7 +48,8 @@ pskFromBytes bytes
 
 {- | Decode a @swarm.key@ file: the @/key/swarm/psk/1.0.0/@ codec line, an
 encoding line (@/base16/@, @/base64/@ or @/bin/@), then the key. Like
-go-libp2p, lines may end in CRLF and data after the key is ignored.
+go-libp2p, lines may end in CRLF and data after the key (such as a trailing
+blank line) is ignored, but a blank line before the key is an error.
 -}
 decodeSwarmKey :: ByteString -> Either String PSK
 decodeSwarmKey file = do
@@ -109,9 +112,20 @@ protectStreamWithNonce (PSK key) nonce raw = do
       , streamClose = streamClose raw
       }
 
+-- | Why a connection could not join the private network.
+data PNetError
+  = -- | The transport (QUIC, WebTransport, WebRTC) has no raw byte stream to encrypt.
+    PNetUnsupportedTransport
+  deriving (Eq, Show)
+
+instance Exception PNetError where
+  displayException PNetUnsupportedTransport =
+    "pnet: private networks require a transport with a raw byte stream; QUIC, WebTransport and WebRTC are not supported"
+
 {- | Protect a raw connection's byte stream. Native multiplexed transports
 (QUIC, WebTransport, WebRTC) have no byte stream to encrypt, so their connections are
-closed and refused rather than allowed outside the private network.
+closed and refused with 'PNetUnsupportedTransport' rather than allowed outside
+the private network.
 -}
 protectConnection :: PSK -> RawConnection -> IO RawConnection
 protectConnection psk raw = case rcEndpoint raw of
@@ -120,7 +134,7 @@ protectConnection psk raw = case rcEndpoint raw of
     pure raw{rcEndpoint = ByteStreamEndpoint protected}
   NativeMuxerEndpoint _ -> do
     rcClose raw
-    fail "pnet: private networks require a transport with a raw byte stream; QUIC, WebTransport and WebRTC are not supported"
+    throwIO PNetUnsupportedTransport
 
 readExactly :: StreamIO -> Int -> IO ByteString
 readExactly stream = go []
