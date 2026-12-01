@@ -75,6 +75,10 @@ data Listener = Listener
   -- ^ The address to advertise now. Transports whose address changes while
   -- listening (WebTransport certificate hashes) update it; others return
   -- 'listenerAddr'.
+  , listenerPunch :: !(Maybe (Multiaddr -> IO ()))
+  -- ^ Send one hole-punching datagram from the listening socket to the
+  -- given address. Only QUIC provides it; DCUtR uses it to open our NAT
+  -- for the peer's incoming dial.
   }
 
 -- | Transport provides dial/listen capabilities for a specific protocol.

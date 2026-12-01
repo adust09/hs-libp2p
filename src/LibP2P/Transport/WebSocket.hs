@@ -261,6 +261,7 @@ listenWebSocket tcp config requestedAddress = do
     , listenerClose = listenerClose tcpListener
     , listenerAddr = appendWebSocketProtocol parsed (listenerAddr tcpListener)
     , listenerCurrentAddr = appendWebSocketProtocol parsed <$> listenerCurrentAddr tcpListener
+    , listenerPunch = Nothing
     }
 
 hasServerTLS :: WebSocketConfig -> Bool

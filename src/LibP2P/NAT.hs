@@ -35,6 +35,7 @@ module LibP2P.NAT
   , upgradeRelayedConnection
   , holePunchTargets
   , dcutrOwnAddrs
+  , quicHolePunch
   , DCUtRUpgradeConfig (..)
   , defaultDCUtRUpgradeConfig
     -- * Circuit client
@@ -44,8 +45,10 @@ module LibP2P.NAT
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async)
-import Control.Concurrent.STM (atomically, modifyTVar', readTVar, writeTVar)
+import Control.Concurrent.Async (async, race)
+import Control.Concurrent.STM (atomically, modifyTVar', readTVar, readTVarIO, retry, writeTVar)
+import Crypto.Random (getRandomBytes)
+import qualified Data.ByteString as BS
 import Control.Monad (filterM, unless, void, when)
 import Data.List (nub)
 import Data.Maybe (fromMaybe, isJust)
@@ -137,20 +140,22 @@ import LibP2P.NAT.Relay.Transport
 import LibP2P.Switch (addTransport, selectTransport, setStreamHandler)
 import LibP2P.Switch.ConnPool (lookupAllConns, lookupConn)
 import LibP2P.Switch.Connection (closeConnection, newStream, newStreamAllowingLimited)
-import LibP2P.Switch.Dial (DialOpts (..), dialWith)
+import LibP2P.Switch.Dial (DialOpts (..), dialWith, sameIpFamily)
 import LibP2P.Switch.Listen (switchListenAddrs)
 import LibP2P.Switch.ResourceManager (releaseConnection)
 import LibP2P.Protocol.Identify (identifyPeer)
 import LibP2P.Protocol.Identify.Message (IdentifyInfo (..))
 import LibP2P.Switch.Types
-  ( ConnState (..)
+  ( ActiveListener (..)
+  , ConnState (..)
   , Connection (..)
   , Direction (..)
   , MuxerSession (..)
   , Switch (..)
   )
 import LibP2P.Switch.Upgrade (upgradeWithSwitchConfig)
-import LibP2P.Transport (RawConnection (..), Transport (..))
+import LibP2P.Transport (Listener (..), RawConnection (..), Transport (..))
+import LibP2P.Transport.QUIC (canDialQUIC)
 
 -- | Configuration for the NAT traversal handlers.
 data NATConfig = NATConfig
@@ -386,7 +391,9 @@ initiateOverRelay sw config relayConn = do
           let dcConfig = DCUtRConfig
                 { dcMaxAttempts = ducMaxAttempts config
                 , dcDialer = \addr ->
-                    holePunchDial sw config False (connPeerId relayConn) [addr]
+                    if canDialQUIC addr
+                      then quicHolePunch sw config (connPeerId relayConn) addr
+                      else holePunchDial sw config False (connPeerId relayConn) [addr]
                 }
           result <- handleOrFail
             (bounded (ducStreamTimeoutMicros config) (initiateDCUtR dcConfig stream ownAddrs))
@@ -421,6 +428,55 @@ holePunchDial sw config asClient peerId addrs = do
     Right Nothing -> Left "hole punch dial timed out"
     Right (Just (Left err)) -> Left (show err)
     Right (Just (Right _conn)) -> Right ()
+
+-- | Our side (@B@) of a QUIC hole punch.
+--
+-- specs/relay/DCUtR: "Upon expiry of the timer, B starts to send UDP
+-- packets filled with random bytes to A's address. Packets should be sent
+-- repeatedly in random intervals between 10 and 200 ms." The resulting
+-- QUIC connection has A as client and B as server, so B does not dial:
+-- the packets leave from our QUIC listener's socket and open our NAT for
+-- A's dial, which arrives on that listener as an ordinary inbound
+-- connection. The interval and the 5 s bound follow go-libp2p's QUIC
+-- transport (@holePunch@, @HolePunchTimeout@).
+quicHolePunch
+  :: Switch -> DCUtRUpgradeConfig -> PeerId -> Multiaddr -> IO (Either String ())
+quicHolePunch sw config peerId addr = do
+  listeners <- map alListener <$> readTVarIO (swListeners sw)
+  case [ punch
+       | listener <- listeners
+       , Just punch <- [listenerPunch listener]
+       , canDialQUIC (listenerAddr listener)
+       , sameIpFamily addr (listenerAddr listener)
+       ] of
+    [] -> pure (Left "no QUIC listener to hole punch from")
+    punch : _ -> do
+      outcome <- try (timeout limit (race (probe punch 0) awaitDirect))
+      pure $ case outcome of
+        Left (e :: SomeException) -> Left (show e)
+        Right Nothing -> Left "QUIC hole punch timed out"
+        Right (Just _) -> Right ()
+  where
+    limit = min quicHolePunchTimeoutMicros (ducDirectDialTimeoutMicros config)
+    probe :: (Multiaddr -> IO ()) -> Int -> IO ()
+    probe punch i = do
+      punch addr
+      jitter <- BS.foldl' (\acc b -> acc * 256 + fromIntegral b) 0
+                  <$> (getRandomBytes 2 :: IO BS.ByteString)
+      let maxSleepMillis = min 200 (10 * (i + 1) * (i + 1))
+      threadDelay ((10 + jitter `mod` maxSleepMillis) * 1000)
+      probe punch (i + 1)
+    -- A's dial lands on our listener and is pooled like any inbound
+    -- connection; a direct one to the peer is the punch succeeding.
+    awaitDirect = atomically $ do
+      conns <- lookupAllConns (swConnPool sw) peerId
+      states <- mapM (readTVar . connState)
+                  (filter (not . isRelayedAddr . connRemoteAddr) conns)
+      unless (ConnOpen `elem` states) retry
+
+-- | go-libp2p's @HolePunchTimeout@ for QUIC.
+quicHolePunchTimeoutMicros :: Int
+quicHolePunchTimeoutMicros = 5000000
 
 -- | Addresses we put in DCUtR CONNECT: the address reported by the relay
 -- that carries this connection, followed by every non-relayed listen

@@ -90,6 +90,7 @@ listenWebRTC identity requestedAddress = do
     , listenerClose = close
     , listenerAddr = advertised
     , listenerCurrentAddr = pure advertised
+    , listenerPunch = Nothing
     }
 
 acceptConnection :: KeyPair -> Ptr FFI.CWebRTCListener -> Multiaddr -> IO RawConnection

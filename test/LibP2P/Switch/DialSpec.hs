@@ -95,6 +95,7 @@ installTestListener sw addr = do
         , listenerClose = pure ()
         , listenerAddr = addr
         , listenerCurrentAddr = pure addr
+        , listenerPunch = Nothing
         }
   atomically $ writeTVar (swListeners sw) [ActiveListener listener worker]
 
