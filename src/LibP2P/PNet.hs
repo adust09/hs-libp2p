@@ -49,7 +49,9 @@ pskFromBytes bytes
 {- | Decode a @swarm.key@ file: the @/key/swarm/psk/1.0.0/@ codec line, an
 encoding line (@/base16/@, @/base64/@ or @/bin/@), then the key. Like
 go-libp2p, lines may end in CRLF and data after the key (such as a trailing
-blank line) is ignored, but a blank line before the key is an error.
+blank line) is ignored. A blank line before the key is an error only for
+@/base16/@: @/base64/@ skips line breaks, and for @/bin/@ the newline is the
+first key byte.
 -}
 decodeSwarmKey :: ByteString -> Either String PSK
 decodeSwarmKey file = do
