@@ -298,7 +298,7 @@ spec = do
         direct <- waitForDirect swB pidA
         map connDirection direct `shouldSatisfy` all (== Inbound)
         map connRemoteAddr direct `shouldSatisfy` all isQUICAddr
-        (directAtA, _) <- connsFor (cDialerSw c) (cTargetId c)
+        directAtA <- waitForDirect (cDialerSw c) (cTargetId c)
         map connDirection directAtA `shouldSatisfy` all (== Outbound)
 
     it "sends punch datagrams from its QUIC listener until the dial timeout" $ do
@@ -314,6 +314,17 @@ spec = do
       length received `shouldSatisfy` (>= 3)
       map (BS.length . fst) received `shouldSatisfy` all (== 64)
       map (sockPort . snd) received `shouldSatisfy` all (== udpPortOf listenB)
+
+    it "lets an outer deadline interrupt the punch" $ do
+      -- initiateOverRelay bounds the whole exchange with timeout; the
+      -- punch must not catch that deadline and carry on as a failure.
+      (swB, _) <- newNode fastConfig
+      _ <- switchListen swB defaultConnectionGater [quicLoopbackAddr]
+      (silentPeer, _) <- mkTestIdentity
+      result <- withUdpLoopback $ \_ peerAddr ->
+        timeout 300000 (quicHolePunch swB (ncDCUtRUpgrade fastConfig) silentPeer peerAddr)
+      switchClose swB
+      isNothing result `shouldBe` True
 
     it "fails rather than reporting success without a QUIC listener" $ do
       (swB, _) <- newNode fastConfig

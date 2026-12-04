@@ -451,9 +451,11 @@ quicHolePunch sw config peerId addr = do
        ] of
     [] -> pure (Left "no QUIC listener to hole punch from")
     punch : _ -> do
-      outcome <- try (timeout limit (race (probe punch 0) awaitDirect))
+      -- trySync: an outer deadline or a cancel must stop us, not become
+      -- an ordinary failed punch.
+      outcome <- trySync (timeout limit (race (probe punch 0) awaitDirect))
       pure $ case outcome of
-        Left (e :: SomeException) -> Left (show e)
+        Left e -> Left (show e)
         Right Nothing -> Left "QUIC hole punch timed out"
         Right (Just _) -> Right ()
   where
