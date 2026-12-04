@@ -54,6 +54,8 @@ import Network.QUIC.Internal
   )
 import qualified Network.QUIC.Server as Server
 import qualified Network.Socket as NS
+import qualified Network.Socket.ByteString as NSB
+import Crypto.Random (getRandomBytes)
 import Network.TLS
   ( CertificateRejectReason (..)
   , CertificateUsage (..)
@@ -72,9 +74,14 @@ newQUICTransport identity = do
   credential <- newIdentityCredential identity
   pure Transport
     { transportDial = dialQUIC credential
-    , transportDialFrom = \local remote -> case local of
-        Nothing -> dialQUIC credential remote
-        Just _ -> fail "QUIC transport does not support binding an existing listen address"
+    -- ponytail: the dial always leaves from a fresh UDP port, because the
+    -- quic library opens the client socket itself (createClientConnection
+    -- -> clientSocket, in 0.2.23 and 0.3.22). A DCUtR dial from here passes
+    -- a NAT with endpoint- or address-dependent filtering but not a
+    -- port-restricted one (Linux MASQUERADE). Upgrade path: a client
+    -- socket bound to the listen port and connect()ed to the peer, once
+    -- quic accepts a caller-supplied socket.
+    , transportDialFrom = const (dialQUIC credential)
     , transportListen = listenQUIC credential
     , transportCanDial = canDialQUIC
     }
@@ -176,7 +183,17 @@ listenQUIC credential requestedAddress = do
     , listenerClose = closeServer worker socket
     , listenerAddr = boundAddress
     , listenerCurrentAddr = pure boundAddress
+    , listenerPunch = Just (punchFrom socket)
     }
+
+-- | Send 64 random bytes from the listening socket, as go-libp2p's QUIC
+-- transport does for a hole punch. The peer's QUIC server discards them;
+-- their purpose is the NAT mapping they leave behind for its dial.
+punchFrom :: NS.Socket -> Multiaddr -> IO ()
+punchFrom socket remote = do
+  target <- either fail pure (multiaddrToSockAddr remote)
+  payload <- getRandomBytes 64
+  void (NSB.sendTo socket payload target)
 
 serverConfig :: Credential -> TMVar () -> ServerConfig
 serverConfig credential ready = defaultServerConfig

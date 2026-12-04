@@ -27,6 +27,7 @@ import LibP2P.NAT
   , defaultNATConfig
   , dcutrOwnAddrs
   , holePunchTargets
+  , quicHolePunch
   , registerNATHandlers
   , upgradeRelayedConnection
   )
@@ -54,7 +55,12 @@ import LibP2P.Switch.ResourceManager
 import LibP2P.Switch.Upgrade (readExact)
 import qualified LibP2P.Switch.Upgrade as Upgrade
 import LibP2P.Transport (ConnectionEndpoint (..), RawConnection (..))
+import LibP2P.Transport.QUIC (newQUICTransport)
 import LibP2P.Transport.TCP (newTCPTransport)
+import qualified Data.ByteString as BS
+import qualified Network.Socket as NS
+import qualified Network.Socket.ByteString as NSB
+import Control.Exception (finally)
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -83,6 +89,7 @@ newNode config = do
   (pid, kp) <- mkTestIdentity
   sw <- newSwitch pid kp
   addTransport sw =<< newTCPTransport
+  addTransport sw =<< newQUICTransport kp
   _ <- registerNATHandlers sw config
   registerIdentifyHandlers sw
   registerPingHandler sw
@@ -103,15 +110,19 @@ data Circuit = Circuit
   }
 
 withCircuitTrio :: NATConfig -> (Circuit -> IO a) -> IO a
-withCircuitTrio config action = do
+withCircuitTrio = withCircuitTrioOn loopbackAddr
+
+-- | 'withCircuitTrio' with every node listening on the given address.
+withCircuitTrioOn :: Multiaddr -> NATConfig -> (Circuit -> IO a) -> IO a
+withCircuitTrioOn listenAddr config action = do
   (swR, pidR) <- newNode config
-  addrsR <- switchListen swR defaultConnectionGater [loopbackAddr]
+  addrsR <- switchListen swR defaultConnectionGater [listenAddr]
   relayAddr <- firstAddr addrsR
   (swB, pidB) <- newNode config
-  _ <- switchListen swB defaultConnectionGater [loopbackAddr]
+  _ <- switchListen swB defaultConnectionGater [listenAddr]
   _ <- switchListen swB defaultConnectionGater [withCircuit relayAddr pidR Nothing]
   (swA, pidA) <- newNode config
-  _ <- switchListen swA defaultConnectionGater [loopbackAddr]
+  _ <- switchListen swA defaultConnectionGater [listenAddr]
   relayed <- timeout 20000000 (dialWith swA defaultDialOpts pidB
                [withCircuit relayAddr pidR (Just pidB)])
   conn <- case relayed of
@@ -161,6 +172,22 @@ spec = do
         (direct1, relayed1) <- connsFor swA pidB
         length direct1 `shouldBe` 1
         length relayed1 `shouldBe` 1
+
+    it "binds a TCP hole punch to the TCP listen port when QUIC listens too" $ do
+      -- Both listen addresses are IPv4; the bind must also match the
+      -- dialling transport, or TCP is handed the QUIC address and fails.
+      (swA, _) <- newNode noPunchConfig
+      (swB, pidB) <- newNode noPunchConfig
+      _ <- switchListen swA defaultConnectionGater [quicLoopbackAddr, loopbackAddr]
+      addrsB <- switchListen swB defaultConnectionGater [loopbackAddr]
+      let opts = defaultDialOpts { doForceDirect = True }
+      result <- timeout 10000000 (dialWith swA opts pidB addrsB)
+      switchClose swA
+      switchClose swB
+      case result of
+        Just (Right conn) -> isRelayedAddr (connRemoteAddr conn) `shouldBe` False
+        Just (Left err) -> expectationFailure ("force-direct TCP dial failed: " ++ show err)
+        Nothing -> expectationFailure "force-direct TCP dial timed out"
 
   describe "connection selection" $
     it "prefers the direct connection once one exists, and falls back to the relay" $
@@ -258,6 +285,55 @@ spec = do
           Nothing -> expectationFailure "upgrade attempt never settled"
           Just DCUtRSuccess -> expectationFailure "upgrade unexpectedly reported success"
           Just (DCUtRFailed _) -> pure ()
+
+  describe "QUIC hole punch" $ do
+    it "upgrades a relayed connection: A dials as the QUIC client, B punches and accepts" $
+      -- specs/relay/DCUtR (QUIC): "The resulting QUIC connection has A as
+      -- client and B as server." On loopback the punch packets are not
+      -- needed for A's dial to land, so what this pins is the roles: B's
+      -- direct connection must be the one A dialled, never one B dialled.
+      withCircuitTrioOn quicLoopbackAddr fastConfig $ \c -> do
+        let swB = cTargetSw c
+            pidA = cDialerId c
+        direct <- waitForDirect swB pidA
+        map connDirection direct `shouldSatisfy` all (== Inbound)
+        map connRemoteAddr direct `shouldSatisfy` all isQUICAddr
+        directAtA <- waitForDirect (cDialerSw c) (cTargetId c)
+        map connDirection directAtA `shouldSatisfy` all (== Outbound)
+
+    it "sends punch datagrams from its QUIC listener until the dial timeout" $ do
+      (swB, _) <- newNode fastConfig
+      listenB <- firstAddr =<< switchListen swB defaultConnectionGater [quicLoopbackAddr]
+      (silentPeer, _) <- mkTestIdentity
+      received <- withUdpLoopback $ \peerSocket peerAddr -> do
+        let config = (ncDCUtRUpgrade fastConfig) { ducDirectDialTimeoutMicros = 700000 }
+        result <- quicHolePunch swB config silentPeer peerAddr
+        result `shouldSatisfy` either (const True) (const False)
+        drainDatagrams peerSocket
+      switchClose swB
+      length received `shouldSatisfy` (>= 3)
+      map (BS.length . fst) received `shouldSatisfy` all (== 64)
+      map (sockPort . snd) received `shouldSatisfy` all (== udpPortOf listenB)
+
+    it "lets an outer deadline interrupt the punch" $ do
+      -- initiateOverRelay bounds the whole exchange with timeout; the
+      -- punch must not catch that deadline and carry on as a failure.
+      (swB, _) <- newNode fastConfig
+      _ <- switchListen swB defaultConnectionGater [quicLoopbackAddr]
+      (silentPeer, _) <- mkTestIdentity
+      result <- withUdpLoopback $ \_ peerAddr ->
+        timeout 300000 (quicHolePunch swB (ncDCUtRUpgrade fastConfig) silentPeer peerAddr)
+      switchClose swB
+      isNothing result `shouldBe` True
+
+    it "fails rather than reporting success without a QUIC listener" $ do
+      (swB, _) <- newNode fastConfig
+      _ <- switchListen swB defaultConnectionGater [loopbackAddr]
+      (peer, _) <- mkTestIdentity
+      result <- quicHolePunch swB (ncDCUtRUpgrade fastConfig) peer
+                  (Multiaddr [IP4 0x7f000001, UDP 9, QuicV1])
+      switchClose swB
+      result `shouldBe` Left "no QUIC listener to hole punch from"
 
   describe "simultaneous-connect roles" $ do
     it "pairs a role-reversed dialler with an ordinary dialler" $ do
@@ -374,6 +450,47 @@ targetRelayConn c = do
 -- direct address is a hole punch target.
 switchListenAddrsOf :: Switch -> IO [Multiaddr]
 switchListenAddrsOf sw = filter (not . isRelayedAddr) <$> switchListenAddrs sw
+
+quicLoopbackAddr :: Multiaddr
+quicLoopbackAddr = Multiaddr [IP4 0x7f000001, UDP 0, QuicV1]
+
+isQUICAddr :: Multiaddr -> Bool
+isQUICAddr (Multiaddr protos) = QuicV1 `elem` protos
+
+udpPortOf :: Multiaddr -> Integer
+udpPortOf (Multiaddr protos) = case [p | UDP p <- protos] of
+  p : _ -> fromIntegral p
+  [] -> error "not a UDP address"
+
+sockPort :: NS.SockAddr -> Integer
+sockPort (NS.SockAddrInet port _) = fromIntegral port
+sockPort other = error ("unexpected address " ++ show other)
+
+-- | Poll until the switch holds a direct connection to the peer.
+waitForDirect :: Switch -> PeerId -> IO [Connection]
+waitForDirect sw pid = go (150 :: Int)
+  where
+    go 0 = fail "no direct connection appeared"
+    go n = do
+      (direct, _) <- connsFor sw pid
+      if null direct then threadDelay 100000 >> go (n - 1) else pure direct
+
+-- | A raw UDP socket standing in for a peer that never dials back.
+withUdpLoopback :: (NS.Socket -> Multiaddr -> IO a) -> IO a
+withUdpLoopback action = do
+  sock <- NS.socket NS.AF_INET NS.Datagram NS.defaultProtocol
+  NS.bind sock (NS.SockAddrInet 0 (NS.tupleToHostAddress (127, 0, 0, 1)))
+  port <- NS.socketPort sock
+  action sock (Multiaddr [IP4 0x7f000001, UDP (fromIntegral port), QuicV1])
+    `finally` NS.close sock
+
+-- | Every datagram already queued on the socket.
+drainDatagrams :: NS.Socket -> IO [(BS.ByteString, NS.SockAddr)]
+drainDatagrams sock = do
+  next <- timeout 100000 (NSB.recvFrom sock 2048)
+  case next of
+    Nothing -> pure []
+    Just datagram -> (datagram :) <$> drainDatagrams sock
 
 -- | Addresses for the in-memory upgrade pairs.
 localAddr :: Multiaddr

@@ -27,6 +27,7 @@ module LibP2P.Switch.Dial
   , initialBackoffSeconds
   , maxBackoffSeconds
   , staggerDelayUs
+  , sameIpFamily
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -395,19 +396,20 @@ staggeredDial sw opts dir pairs =
     spawnWorkers = forM (zip [0 :: Int ..] pairs) $ \(i, (addr, transport)) ->
       async $ do
         when (i > 0) $ threadDelay (i * staggerDelayUs)
-        localBind <- localBindFor sw (doForceDirect opts) addr
+        localBind <- localBindFor sw (doForceDirect opts) transport addr
         rawConn <- transportDialFrom transport localBind addr
         upgradeWithSwitchConfig (swConfig sw) (swResourceMgr sw) dir (swIdentityKey sw) rawConn
           `catch` \(err :: SomeException) -> rcClose rawConn >> throwIO err
 
 -- | Hole-punch dials bind the outgoing socket to a same-family listen
--- address so the SYN shares the listen port. Ordinary dials leave the
--- source port ephemeral.
-localBindFor :: Switch -> Bool -> Multiaddr -> IO (Maybe Multiaddr)
-localBindFor _ False _ = pure Nothing
-localBindFor sw True remote = do
+-- address of the dialling transport, so the SYN shares the listen port.
+-- Ordinary dials leave the source port ephemeral.
+localBindFor :: Switch -> Bool -> Transport -> Multiaddr -> IO (Maybe Multiaddr)
+localBindFor _ False _ _ = pure Nothing
+localBindFor sw True transport remote = do
   addrs <- switchListenAddrs sw
-  pure $ find (sameIpFamily remote) (filter (not . isRelayedAddr) addrs)
+  pure $ find (\a -> sameIpFamily remote a && transportCanDial transport a)
+              (filter (not . isRelayedAddr) addrs)
 
 sameIpFamily :: Multiaddr -> Multiaddr -> Bool
 sameIpFamily a b = ipKind a == ipKind b && ipKind a /= Nothing

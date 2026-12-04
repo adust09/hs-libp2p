@@ -195,6 +195,7 @@ listenMutable sw = do
         , listenerClose = writeIORef closedRef True
         , listenerAddr = addrA
         , listenerCurrentAddr = readTVar addrVar
+        , listenerPunch = Nothing
         }
   addTransport sw Transport
     { transportDial = const (fail "unused")

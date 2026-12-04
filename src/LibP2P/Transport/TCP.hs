@@ -149,6 +149,7 @@ tcpListen (Multiaddr [IP4 w, TCP port]) = do
     , listenerClose = NS.close sock
     , listenerAddr = boundAddr
     , listenerCurrentAddr = pure boundAddr
+    , listenerPunch = Nothing
     }
 tcpListen (Multiaddr [IP6 bs, TCP port]) = do
   let ipv6 = bytesToIPv6 bs
@@ -168,6 +169,7 @@ tcpListen (Multiaddr [IP6 bs, TCP port]) = do
     , listenerClose = NS.close sock
     , listenerAddr = boundAddr
     , listenerCurrentAddr = pure boundAddr
+    , listenerPunch = Nothing
     }
 tcpListen _ = fail "tcpListen: unsupported multiaddr"
 

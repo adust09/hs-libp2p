@@ -152,6 +152,7 @@ listenSignaled sw state requested = do
     , listenerClose = close
     , listenerAddr = advertised
     , listenerCurrentAddr = pure advertised
+    , listenerPunch = Nothing
     }
 
 startCircuitPump :: Listener -> WebRTCListenerState -> IO (Async ())
