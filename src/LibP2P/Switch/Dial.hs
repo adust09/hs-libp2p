@@ -49,6 +49,7 @@ import Control.Exception
   ( SomeException
   , bracketOnError
   , catch
+  , displayException
   , finally
   , fromException
   , onException
@@ -62,6 +63,7 @@ import Data.Time.Clock (NominalDiffTime, addUTCTime, getCurrentTime)
 import LibP2P.Crypto.PeerId (PeerId)
 import LibP2P.Multiaddr (Multiaddr (..), fromBytes, isRelayedAddr, splitP2P)
 import LibP2P.Multiaddr.Protocol (Protocol (..))
+import LibP2P.PNet (PNetError)
 import LibP2P.Protocol.Identify.Message (IdentifyInfo (..))
 import LibP2P.Switch.CertifiedRecords (CertifiedRecord (..))
 import LibP2P.Switch.ConnPool (addConn, lookupConn)
@@ -419,9 +421,13 @@ sameIpFamily a b = ipKind a == ipKind b && ipKind a /= Nothing
     ipKind _ = Nothing
 
 -- | Wait for the first successful async result, cancelling the rest.
--- If all fail, return DialAllFailed with all error messages.
-collectResults :: [Async Connection] -> [String] -> IO (Either DialError Connection)
-collectResults [] errs = pure (Left (DialAllFailed (reverse errs)))
+-- If all fail, return DialAllFailed with all error messages, or
+-- DialUpgradeFailed when every attempt was refused by the private network.
+collectResults :: [Async Connection] -> [SomeException] -> IO (Either DialError Connection)
+collectResults [] errs@(_ : _)
+  | Just (refusal : _) <- traverse fromException errs =
+      pure (Left (DialUpgradeFailed (displayException (refusal :: PNetError))))
+collectResults [] errs = pure (Left (DialAllFailed (map show (reverse errs))))
 collectResults workers errs = do
   (completed, result) <- waitAnyCatch workers
   let remaining = filter (/= completed) workers
@@ -433,7 +439,7 @@ collectResults workers errs = do
       Just resourceErr -> do
         cancelAndCloseWorkers remaining
         pure (Left (DialResourceLimit (resourceErr :: ResourceError)))
-      Nothing -> collectResults remaining (show ex : errs)
+      Nothing -> collectResults remaining (ex : errs)
 
 -- | Stop losing dial workers and close any connection that crossed the
 -- upgrade finish line before cancellation reached it.
