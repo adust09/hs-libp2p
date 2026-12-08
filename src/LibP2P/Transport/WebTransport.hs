@@ -268,6 +268,7 @@ listenWebTransport identity currentCertificates publishedCertificates requestedA
       , listenerClose = cancel roller >> closeServer worker socket
       , listenerAddr = advertised
       , listenerCurrentAddr = advertise <$> publishedCertificates
+      , listenerPunch = Nothing
       }
 
 -- | How often a listener checks whether its certificates are due to roll,

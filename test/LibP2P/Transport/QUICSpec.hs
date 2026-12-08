@@ -24,6 +24,8 @@ import LibP2P.Transport
   , Transport (..)
   )
 import LibP2P.Transport.QUIC (canDialQUIC, newQUICTransport)
+import qualified Network.Socket as NS
+import qualified Network.Socket.ByteString as NSB
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -59,6 +61,38 @@ spec = do
           clientMuxer <- expectNative clientRaw
           serverMuxer <- expectNative serverRaw
           exchangePayload clientMuxer serverMuxer
+
+  describe "hole punching" $ do
+    it "sends a 64-byte datagram from the listening socket's port" $ do
+      (_, key) <- generateIdentity
+      transport <- newQUICTransport key
+      bracket (transportListen transport (parseAddr "/ip4/127.0.0.1/udp/0/quic-v1")) listenerClose $ \listener ->
+        bracket udpLoopbackSocket NS.close $ \peerSocket -> do
+          peerPort <- NS.socketPort peerSocket
+          punch <- maybe (fail "QUIC listener has no punch") pure (listenerPunch listener)
+          punch (Multiaddr [IP4 0x7f000001, UDP (fromIntegral peerPort), QuicV1])
+          received <- timeout 2000000 (NSB.recvFrom peerSocket 2048)
+          (payload, source) <- maybe (fail "no punch datagram arrived") pure received
+          BS.length payload `shouldBe` 64
+          sourcePort source `shouldBe` udpPort (listenerAddr listener)
+
+    -- The quic library opens the client socket itself, so a dial that
+    -- asks to share the listen port goes out from a fresh one rather than
+    -- failing; DCUtR's peer A depends on it.
+    it "dials when asked to bind a listen address" $ do
+      (_, clientKey) <- generateIdentity
+      (serverPeer, serverKey) <- generateIdentity
+      clientTransport <- newQUICTransport clientKey
+      serverTransport <- newQUICTransport serverKey
+      let loopback = parseAddr "/ip4/127.0.0.1/udp/0/quic-v1"
+      bracket (transportListen clientTransport loopback) listenerClose $ \clientListener ->
+        bracket (transportListen serverTransport loopback) listenerClose $ \serverListener -> do
+          connected <- timeout 10000000 $ concurrently
+            (transportDialFrom clientTransport (Just (listenerAddr clientListener)) (listenerAddr serverListener))
+            (listenerAccept serverListener)
+          (clientRaw, serverRaw) <- maybe (fail "QUIC dial timed out") pure connected
+          nativePeerId <$> expectNative clientRaw `shouldReturn` serverPeer
+          rcClose clientRaw >> rcClose serverRaw
 
   describe "Switch integration" $ do
     it "registers through addTransport and runs Ping without Noise or Yamux" $ do
@@ -133,6 +167,20 @@ generateIdentity = do
   result <- generateKeyPair
   keyPair <- either fail pure result
   pure (fromPublicKey (publicKey keyPair), keyPair)
+
+udpLoopbackSocket :: IO NS.Socket
+udpLoopbackSocket = do
+  socket <- NS.socket NS.AF_INET NS.Datagram NS.defaultProtocol
+  NS.bind socket (NS.SockAddrInet 0 (NS.tupleToHostAddress (127, 0, 0, 1)))
+  pure socket
+
+sourcePort :: NS.SockAddr -> Integer
+sourcePort (NS.SockAddrInet port _) = fromIntegral port
+sourcePort other = error ("unexpected source address " <> show other)
+
+udpPort :: Multiaddr -> Integer
+udpPort (Multiaddr [IP4 _, UDP port, QuicV1]) = fromIntegral port
+udpPort other = error ("unexpected listen address " <> show other)
 
 parseAddr :: Text -> Multiaddr
 parseAddr text = case fromText text of

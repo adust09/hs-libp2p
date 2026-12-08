@@ -232,6 +232,7 @@ listenCircuit sw st refreshCfg addr = do
     , listenerClose  = unregisterQueue st (caRelayId circuit)
     , listenerAddr   = listenAddr
     , listenerCurrentAddr = pure listenAddr
+    , listenerPunch = Nothing
     }
 
 -- | Extract the expiration time the relay granted, per circuit-v2's
